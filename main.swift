@@ -167,6 +167,33 @@ enum InstalledApps {
     }
 }
 
+// MARK: 즐겨찾기
+
+enum Favorites {
+    static let changed = Notification.Name("SideDockFavoritesChanged")
+    private static let key = "favorites"
+
+    static var paths: [String] { UserDefaults.standard.stringArray(forKey: key) ?? [] }
+
+    static func toggle(_ item: Item) {
+        var next = paths
+        if let index = next.firstIndex(of: item.key) { next.remove(at: index) } else { next.append(item.key) }
+        UserDefaults.standard.set(next, forKey: key)
+        NotificationCenter.default.post(name: changed, object: nil)
+    }
+
+    // 즐겨찾기를 추가한 순서대로 앞에 두고 나머지를 잇는다. 지워진 앱은 건너뛴다.
+    static func first(_ items: [Item]) -> [Item] {
+        let pinned = paths.compactMap { path -> Item? in
+            if let item = items.first(where: { $0.key == path }) { return item }
+            guard FileManager.default.fileExists(atPath: path) else { return nil }
+            return Item(kind: .app, title: FileManager.default.displayName(atPath: path), url: URL(fileURLWithPath: path))
+        }
+        let keys = Set(pinned.map(\.key))
+        return pinned + items.filter { !keys.contains($0.key) }
+    }
+}
+
 // MARK: 이름표
 
 final class NameLabel {
@@ -396,6 +423,9 @@ final class TileView: NSView {
         func add(_ title: String, _ action: Selector) { menu.addItem(withTitle: title, action: action, keyEquivalent: "").target = self }
         add("열기", #selector(choose))
         if item.kind != .trash { add("Finder에서 보기", #selector(reveal)) }
+        if item.kind == .app {
+            add(Favorites.paths.contains(item.key) ? "팔레트 즐겨찾기에서 빼기" : "팔레트 즐겨찾기에 추가", #selector(toggleFavorite))
+        }
         if item.kind == .app, let app = runningApp {
             menu.addItem(.separator())
             add("가리기", #selector(hideApp))
@@ -403,6 +433,7 @@ final class TileView: NSView {
         }
         return menu
     }
+    @objc private func toggleFavorite() { Favorites.toggle(item) }
     @objc private func reveal() { if let url = item.url { NSWorkspace.shared.activateFileViewerSelecting([url]) } }
     @objc private func hideApp() { runningApp?.hide() }
     @objc private func quitApp() { runningApp?.terminate() }
@@ -527,21 +558,35 @@ final class Palette {
         anchor = point
         showsAll = false
         panel.forgetCommand()
-        present(items + [Item(kind: .more, title: "모든 앱")], columns: max(3, Int(ceil(sqrt(Double(items.count + 1) * 1.6)))))
+        presentCompact()
+    }
+
+    // 보던 자리에서 목록만 바꾼다.
+    func update(_ items: [Item]) {
+        guard isOpen else { return }
+        self.items = items
+        if showsAll { present(rest, columns: 8, refreshing: true) } else { presentCompact(refreshing: true) }
+    }
+
+    private func presentCompact(refreshing: Bool = false) {
+        present(items + [Item(kind: .more, title: "모든 앱")], columns: max(3, Int(ceil(sqrt(Double(items.count + 1) * 1.6)))), refreshing: refreshing)
+    }
+
+    private var rest: [Item] {
+        let shown = Set(items.map(\.key))
+        return installed.filter { !shown.contains($0.key) }
     }
 
     func toggleAll() {
         guard isOpen else { return }
         if showsAll { return open(items, at: anchor) }
-        let shown = Set(items.map(\.key))
-        let rest = installed.filter { !shown.contains($0.key) }
         guard !rest.isEmpty else { return }
         showsAll = true
         present(rest, columns: 8)
     }
 
-    private func present(_ items: [Item], columns limit: Int) {
-        guard let screen = NSScreen.screens.first(where: { $0.frame.contains(anchor) }) ?? NSScreen.screens.first else { return }
+    private func present(_ items: [Item], columns limit: Int, refreshing: Bool = false) {
+        guard !items.isEmpty, let screen = NSScreen.screens.first(where: { $0.frame.contains(anchor) }) ?? NSScreen.screens.first else { return }
         let area = screen.visibleFrame.insetBy(dx: 6, dy: 6)
         let columns = min(items.count, limit)
         let rows = (items.count + columns - 1) / columns
@@ -569,10 +614,12 @@ final class Palette {
         scroll.layer?.cornerRadius = glass.cornerRadius
         scroll.layer?.masksToBounds = true
         scroll.documentView = list
+        // 새로 고칠 때는 위에서부터 내려온 만큼을 지킨다.
+        let scrolled = refreshing ? content.map { ($0.documentView?.frame.height ?? 0) - $0.contentView.bounds.maxY } ?? 0 : 0
         content?.removeFromSuperview()
         content = scroll
         root.addSubview(scroll)
-        scroll.contentView.scroll(to: NSPoint(x: 0, y: list.frame.height - size.height))
+        scroll.contentView.scroll(to: NSPoint(x: 0, y: max(0, list.frame.height - size.height - scrolled)))
         scroll.reflectScrolledClipView(scroll.contentView)
 
         let center = NSPoint(x: size.width / 2, y: list.frame.height - size.height / 2)
@@ -590,7 +637,7 @@ final class Palette {
                 onChoose(tile.item)
             }
             list.addSubview(tile)
-            if row < visibleRows { tile.unfold(from: center, delay: hypot(frame.midX - center.x, frame.midY - center.y) / 6000) }
+            if row < visibleRows, !refreshing { tile.unfold(from: center, delay: hypot(frame.midX - center.x, frame.midY - center.y) / 6000) }
         }
 
         if !isOpen { panel.alphaValue = 0 }
@@ -687,6 +734,8 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let menu = NSMenu()
     private let palette = Palette()
     private let trigger = ClickTrigger()
+    private var menuIsOpen = false
+    private var paletteItems: [Item] { Favorites.first(items.filter { $0.kind == .app }) }
     private let queue = DispatchQueue(label: "sidedock.refresh", qos: .userInteractive)
     private var items: [Item] = []
     private var tiles: [String: TileView] = [:]
@@ -723,10 +772,11 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         trigger.isEnabled = UserDefaults.standard.object(forKey: "paletteOnCommandClick") as? Bool ?? true
         trigger.onClick = { [weak self] point, command in
             guard let self else { return false }
-            if palette.isOpen && palette.frame.contains(point) { return false }
+            // 메뉴가 팔레트 밖으로 나와 있을 때 메뉴를 고른 클릭으로 닫히지 않게 한다.
+            if menuIsOpen || palette.isOpen && palette.frame.contains(point) { return false }
             let onBar = panel.convertToScreen(glass.frame).contains(point)
             if command && !onBar {
-                palette.open(items.filter { $0.kind == .app }, at: point)
+                palette.open(paletteItems, at: point)
                 rescanInstalled()
                 return true
             }
@@ -734,6 +784,13 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return false
         }
         trigger.install()
+        let center = NotificationCenter.default
+        center.addObserver(forName: Favorites.changed, object: nil, queue: .main) { [weak self] _ in
+            guard let self else { return }
+            palette.update(paletteItems)
+        }
+        center.addObserver(forName: NSMenu.didBeginTrackingNotification, object: nil, queue: nil) { [weak self] _ in self?.menuIsOpen = true }
+        center.addObserver(forName: NSMenu.didEndTrackingNotification, object: nil, queue: nil) { [weak self] _ in self?.menuIsOpen = false }
 
         let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
             self?.refresh()
