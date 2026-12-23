@@ -1,3 +1,5 @@
+<img src="icon.png" width="128" alt="SideDock 아이콘">
+
 # SideDock
 
 화면 오른쪽에 떠 있는 작은 Dock입니다. 진짜 Dock은 자동으로 숨기고, 창 위에 겹쳐서 항상 보입니다. Dock 앞에서 멈추던 창도 화면 끝까지 넓힐 수 있습니다.
