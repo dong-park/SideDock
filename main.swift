@@ -165,7 +165,9 @@ enum InstalledApps {
     static func launch(_ url: URL) {
         let configuration = NSWorkspace.OpenConfiguration()
         configuration.activates = true
-        NSWorkspace.shared.openApplication(at: url, configuration: configuration)
+        NSWorkspace.shared.openApplication(at: url, configuration: configuration) { app, _ in
+            DispatchQueue.main.async { App.cursor.follow(app) }
+        }
     }
 }
 
@@ -718,6 +720,72 @@ final class ClickTrigger {
     }
 }
 
+// MARK: 커서 따라가기
+
+final class CursorFollower {
+    private var generation = 0
+
+    // 바뀐 앱의 창이 커서와 다른 모니터에 있으면 그 모니터 한가운데로 커서를 옮긴다.
+    func follow(_ app: NSRunningApplication?) {
+        guard Preferences.shared.cursorFollows, NSScreen.screens.count > 1,
+              let app, app.activationPolicy == .regular else { return }
+        generation += 1
+        attempt(app.processIdentifier, generation, remaining: 15)
+    }
+
+    // 앱이 막 앞으로 나온 순간에는 창이 아직 안 잡힐 수 있어 잠깐 되풀이해 본다. 끄는 중이면 놓을 때까지 기다린다.
+    private func attempt(_ pid: pid_t, _ current: Int, remaining: Int) {
+        guard current == generation, remaining > 0 else { return }
+        guard NSEvent.pressedMouseButtons == 0, let window = Self.windowFrame(of: pid) else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in self?.attempt(pid, current, remaining: remaining - 1) }
+            return
+        }
+        guard let target = Self.target(window: window, cursor: NSEvent.mouseLocation, screens: NSScreen.screens.map(\.frame)) else { return }
+        CGWarpMouseCursorPosition(Self.flip(target))
+        // 옮긴 직후 마우스가 잠깐 굳는 것을 막는다.
+        CGAssociateMouseAndMouseCursorPosition(1)
+    }
+
+    static func target(window: NSRect, cursor: NSPoint, screens: [NSRect]) -> NSPoint? {
+        func overlap(_ screen: NSRect) -> CGFloat { let shared = screen.intersection(window); return shared.width * shared.height }
+        guard let screen = screens.max(by: { overlap($0) < overlap($1) }), overlap(screen) > 0, !screen.contains(cursor) else { return nil }
+        return NSPoint(x: screen.midX, y: screen.midY)
+    }
+
+    static func windowFrame(of pid: pid_t) -> NSRect? {
+        focusedWindowFrame(of: pid) ?? frontWindowFrame(of: pid)
+    }
+
+    private static func focusedWindowFrame(of pid: pid_t) -> NSRect? {
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.1)
+        func value(_ element: AXUIElement, _ name: String) -> CFTypeRef? {
+            var result: CFTypeRef?
+            return AXUIElementCopyAttributeValue(element, name as CFString, &result) == .success ? result : nil
+        }
+        guard let found = value(app, kAXFocusedWindowAttribute) else { return nil }
+        let window = found as! AXUIElement
+        guard value(window, kAXRoleAttribute) as? String == kAXWindowRole,
+              let position = value(window, kAXPositionAttribute), let size = value(window, kAXSizeAttribute) else { return nil }
+        var rect = CGRect.zero
+        AXValueGetValue(position as! AXValue, .cgPoint, &rect.origin)
+        AXValueGetValue(size as! AXValue, .cgSize, &rect.size)
+        return flip(rect)
+    }
+
+    // 손쉬운 사용 권한이 없을 때 쓴다.
+    private static func frontWindowFrame(of pid: pid_t) -> NSRect? {
+        let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+        let front = windows.first { $0[kCGWindowOwnerPID as String] as? pid_t == pid && $0[kCGWindowLayer as String] as? Int == 0 }
+        return (front?[kCGWindowBounds as String] as? NSDictionary).flatMap { CGRect(dictionaryRepresentation: $0) }.map(flip)
+    }
+
+    // 창과 커서 API는 왼쪽 위가 원점이고 AppKit은 왼쪽 아래가 원점이다.
+    private static var height: CGFloat { NSScreen.screens.first?.frame.height ?? 0 }
+    private static func flip(_ point: NSPoint) -> CGPoint { CGPoint(x: point.x, y: height - point.y) }
+    private static func flip(_ rect: CGRect) -> NSRect { NSRect(x: rect.minX, y: height - rect.maxY, width: rect.width, height: rect.height) }
+}
+
 // MARK: 환경설정
 
 final class Preferences: ObservableObject {
@@ -740,11 +808,14 @@ final class Preferences: ObservableObject {
     // 비어 있으면 쓰지 않는다.
     @Published var expandKey: NSEvent.ModifierFlags { didSet { store.set(expandKey.rawValue, forKey: "expandKey") } }
 
+    @Published var cursorFollows: Bool { didSet { store.set(cursorFollows, forKey: "cursorFollows") } }
+
     private init() {
         let store = UserDefaults.standard
         func keys(_ name: String) -> NSEvent.ModifierFlags {
             (store.object(forKey: name) as? UInt).map { NSEvent.ModifierFlags(rawValue: $0).intersection(Self.usable) } ?? .command
         }
+        cursorFollows = store.bool(forKey: "cursorFollows")
         paletteIsOn = store.object(forKey: "paletteOnCommandClick") as? Bool ?? true
         let button = store.integer(forKey: "openButton")
         openButton = Self.buttons.indices.contains(button) ? button : 0
@@ -826,6 +897,14 @@ struct PreferencesView: View {
                 }
             } footer: {
                 note("팔레트가 열려 있을 때 눌러 주세요. 팔레트의 + 버튼으로도 펼칠 수 있어요.")
+            }
+
+            Section {
+                Toggle("커서도 앱을 따라가기", isOn: $preferences.cursorFollows)
+            } header: {
+                Text("모니터 여러 대")
+            } footer: {
+                note("다른 모니터에 있는 앱으로 바꾸면 그 화면 한가운데로 커서를 옮겨요.")
             }
 
             Section("일반") {
@@ -911,6 +990,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         CFPreferencesCopyAppValue("show-process-indicators" as CFString, "com.apple.dock" as CFString) as? Bool ?? true
 
     static let label = NameLabel()
+    static let cursor = CursorFollower()
     static let bounceRoom: CGFloat = 22
     // 유리 그림자가 창 테두리에서 각지게 잘리지 않을 만큼 띄운다. 창 그림자까지 켜면 테두리가 겹쳐 거칠어진다.
     static let shadowRoom: CGFloat = 40
@@ -992,6 +1072,9 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
             guard let self else { return }
             apply(items, animated: false)
+        }
+        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { note in
+            App.cursor.follow(note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)
         }
         // 켜지고 꺼지는 순간 바로 반영한다. 진짜 Dock은 조금 늦게 바뀌므로 한 번 더 본다.
         for name in [NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didTerminateApplicationNotification] {
