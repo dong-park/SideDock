@@ -149,7 +149,15 @@ enum InstalledApps {
                 if seen.insert(item.key).inserted { result.append(item) }
             }
         }
-        return result.sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
+        // 최근에 연 순서로, 연 기록이 없으면 뒤에 이름순으로 둔다.
+        let opened = result.map { ($0, $0.url.flatMap(lastOpened) ?? .distantPast) }
+        return opened.sorted {
+            $0.1 != $1.1 ? $0.1 > $1.1 : $0.0.title.localizedStandardCompare($1.0.title) == .orderedAscending
+        }.map(\.0)
+    }
+
+    private static func lastOpened(_ url: URL) -> Date? {
+        MDItemCreateWithURL(nil, url as CFURL).flatMap { MDItemCopyAttribute($0, kMDItemLastUsedDate) as? Date }
     }
 
     static func launch(_ url: URL) {
