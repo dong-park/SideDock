@@ -858,6 +858,50 @@ struct PreferencesView: View {
     }
 }
 
+// MARK: 메뉴 막대 아이콘
+
+enum MenuBarIcon {
+    // 앱 아이콘의 닥스훈트 얼굴. 24x24 좌표로 그린다.
+    static let image: NSImage = {
+        let image = NSImage(size: NSSize(width: 20, height: 20), flipped: false) { rect in
+            let scale = NSAffineTransform()
+            scale.scale(by: rect.width / 24)
+            scale.concat()
+            func point(_ x: CGFloat, _ y: CGFloat) -> NSPoint { NSPoint(x: x, y: y) }
+
+            let head = NSBezierPath()
+            head.move(to: point(1.6, 13.2))
+            head.curve(to: point(5.2, 16.4), controlPoint1: point(1.4, 15.4), controlPoint2: point(3.2, 16.3))
+            head.curve(to: point(13.4, 21.6), controlPoint1: point(8, 16.8), controlPoint2: point(8.6, 21.6))
+            head.curve(to: point(20.2, 14.6), controlPoint1: point(17.6, 21.6), controlPoint2: point(19, 18.4))
+            head.curve(to: point(19.2, 4.4), controlPoint1: point(21.6, 10.6), controlPoint2: point(23.4, 5.4))
+            head.curve(to: point(14, 8.2), controlPoint1: point(16.6, 3.8), controlPoint2: point(14.6, 5.6))
+            head.curve(to: point(7, 7.4), controlPoint1: point(12, 7), controlPoint2: point(9.6, 6.8))
+            head.curve(to: point(1.6, 13.2), controlPoint1: point(3.4, 8.2), controlPoint2: point(1.8, 10.6))
+            head.close()
+            let ear = NSBezierPath()
+            ear.move(to: point(15.4, 17.2))
+            ear.curve(to: point(14, 8.2), controlPoint1: point(14, 14.4), controlPoint2: point(13.4, 11.2))
+            let eye = NSBezierPath()
+            eye.move(to: point(7.9, 14.4))
+            eye.curve(to: point(11.4, 14.8), controlPoint1: point(8.6, 13), controlPoint2: point(10.6, 13))
+
+            NSColor.black.set()
+            for path in [head, ear, eye] {
+                path.lineWidth = 1.9
+                path.lineCapStyle = .round
+                path.lineJoinStyle = .round
+                path.stroke()
+            }
+            NSBezierPath(ovalIn: NSRect(x: 1.7, y: 12, width: 3.6, height: 3.4)).fill()
+            return true
+        }
+        image.isTemplate = true
+        image.accessibilityDescription = "SideDock"
+        return image
+    }()
+}
+
 // MARK: 앱
 
 final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
@@ -874,6 +918,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let glass = NSGlassEffectView()
     private let content = NSView()
     private let menu = NSMenu()
+    private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     private let palette = Palette()
     private let trigger = ClickTrigger()
     private var menuIsOpen = false
@@ -904,6 +949,8 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         panel.contentView = root
         menu.delegate = self
         content.menu = menu
+        statusItem.button?.image = MenuBarIcon.image
+        statusItem.menu = menu
 
         apply(RealDock.items(), animated: false)
         panel.orderFrontRegardless()

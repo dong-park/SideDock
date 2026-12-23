@@ -32,7 +32,7 @@ open ~/Applications/SideDock.app
 
 ## 설정
 
-휴지통 위 구분선을 오른쪽 클릭하고 「환경설정…」을 고릅니다. 켜져 있는 SideDock을 Finder에서 다시 열어도 됩니다.
+메뉴 막대의 닥스훈트 아이콘을 누르고 「환경설정…」을 고릅니다. 휴지통 위 구분선을 오른쪽 클릭해도 같은 메뉴가 나옵니다. 켜져 있는 SideDock을 Finder에서 다시 열어도 됩니다.
 
 <img src="docs/settings.png" width="520" alt="SideDock 환경설정 창">
 
