@@ -3,7 +3,7 @@ import ApplicationServices
 import ServiceManagement
 
 struct Item: Equatable {
-    enum Kind { case app, file, separator, trash }
+    enum Kind { case app, file, separator, trash, more }
     var kind: Kind
     var title = ""
     var url: URL?
@@ -14,6 +14,7 @@ struct Item: Equatable {
         switch kind {
         case .separator: "separator"
         case .trash: "trash"
+        case .more: "more"
         default: url?.standardizedFileURL.path ?? title
         }
     }
@@ -111,6 +112,50 @@ enum RealDock {
         result += tiles("persistent-others").map { Item(kind: .file, title: $0.0, url: $0.1) }
         result.append(Item(kind: .trash, title: "휴지통"))
         return result
+    }
+}
+
+// MARK: 설치된 앱
+
+enum InstalledApps {
+    private static let icons = NSCache<NSString, NSImage>()
+
+    static func icon(_ url: URL) -> NSImage {
+        if let cached = icons.object(forKey: url.path as NSString) { return cached }
+        let image = NSWorkspace.shared.icon(forFile: url.path)
+        // 처음 그릴 때 드는 시간을 여기서 미리 쓴다.
+        var rect = NSRect(x: 0, y: 0, width: 58, height: 58)
+        if let drawn = image.cgImage(forProposedRect: &rect, context: nil, hints: [.ctm: AffineTransform(scale: 2) as NSAffineTransform]) {
+            let ready = NSImage(cgImage: drawn, size: rect.size)
+            icons.setObject(ready, forKey: url.path as NSString)
+            return ready
+        }
+        return image
+    }
+
+    static func scan() -> [Item] {
+        let files = FileManager.default
+        func children(_ folder: URL) -> [URL] {
+            (try? files.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.isDirectoryKey], options: .skipsHiddenFiles)) ?? []
+        }
+        var seen = Set<String>()
+        var result: [Item] = []
+        for root in ["/Applications", "/System/Applications", NSHomeDirectory() + "/Applications"] {
+            let top = children(URL(fileURLWithPath: root))
+            // 유틸리티처럼 한 단계 아래 폴더에 든 앱까지 본다.
+            let nested = top.filter { $0.pathExtension != "app" && $0.hasDirectoryPath }.flatMap(children)
+            for url in top + nested where url.pathExtension == "app" && url.path != Bundle.main.bundlePath {
+                let item = Item(kind: .app, title: files.displayName(atPath: url.path), url: url)
+                if seen.insert(item.key).inserted { result.append(item) }
+            }
+        }
+        return result.sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
+    }
+
+    static func launch(_ url: URL) {
+        let configuration = NSWorkspace.OpenConfiguration()
+        configuration.activates = true
+        NSWorkspace.shared.openApplication(at: url, configuration: configuration)
     }
 }
 
@@ -227,8 +272,18 @@ final class TileView: NSView {
     func loadImage() {
         switch item.kind {
         case .separator: image = nil
+        case .more:
+            image = NSImage(size: NSSize(width: 100, height: 100), flipped: false) { rect in
+                NSColor.labelColor.withAlphaComponent(0.08).setFill()
+                NSBezierPath(roundedRect: rect.insetBy(dx: 10, dy: 10), xRadius: 19, yRadius: 19).fill()
+                NSColor.labelColor.withAlphaComponent(0.55).setFill()
+                for bar in [NSRect(x: 47, y: 32, width: 6, height: 36), NSRect(x: 32, y: 47, width: 36, height: 6)] {
+                    NSBezierPath(roundedRect: bar, xRadius: 3, yRadius: 3).fill()
+                }
+                return true
+            }
         case .trash: image = NSImage(named: TileView.trashIsEmpty ? NSImage.trashEmptyName : NSImage.trashFullName)
-        default: image = item.url.map { NSWorkspace.shared.icon(forFile: $0.path) }
+        default: image = item.url.map(InstalledApps.icon)
         }
         needsLayout = true
     }
@@ -237,13 +292,13 @@ final class TileView: NSView {
         super.layout()
         guard item.kind != .separator else { return }
         let side = min(bounds.height, bounds.width) - inset * 2
-        // 커졌을 때도 또렷하도록 넉넉한 크기로 뽑는다.
-        image?.size = NSSize(width: side * 1.2, height: side * 1.2)
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         icon.bounds = NSRect(x: 0, y: 0, width: side, height: side)
         icon.position = NSPoint(x: bounds.midX, y: bounds.midY)
-        icon.contents = image?.layerContents(forContentsScale: window?.backingScaleFactor ?? 2)
+        // 넉넉한 크기로 준비해 둔 그림을 줄여 쓴다. 커졌을 때도 또렷하다.
+        icon.contents = image?.cgImage(forProposedRect: nil, context: nil, hints: nil)
+        icon.minificationFilter = .trilinear
         CATransaction.commit()
         drawBadge()
     }
@@ -327,11 +382,11 @@ final class TileView: NSView {
     }
 
     override func menu(for event: NSEvent) -> NSMenu? {
-        guard item.kind != .separator else { return super.menu(for: event) }
+        guard item.kind != .separator, item.kind != .more else { return super.menu(for: event) }
         App.label.hide(after: 0)
         let menu = NSMenu()
         func add(_ title: String, _ action: Selector) { menu.addItem(withTitle: title, action: action, keyEquivalent: "").target = self }
-        add("열기", #selector(open))
+        add("열기", #selector(choose))
         if item.kind != .trash { add("Finder에서 보기", #selector(reveal)) }
         if item.kind == .app, let app = runningApp {
             menu.addItem(.separator())
@@ -374,20 +429,18 @@ final class TileView: NSView {
         settle()
         choose()
     }
-    private func choose() { if let onOpen { onOpen(self) } else { open() } }
+    @objc private func choose() { if let onOpen { onOpen(self) } else { open() } }
     override func accessibilityPerformPress() -> Bool { choose(); return true }
 
     @objc func open() {
         switch item.kind {
-        case .separator: break
+        case .separator, .more: break
         case .trash: NSWorkspace.shared.open(URL(fileURLWithPath: NSHomeDirectory() + "/.Trash"))
         case .file: if let url = item.url { NSWorkspace.shared.open(url) }
         case .app:
             guard let url = item.url else { return }
             if runningApp == nil { bounce() }
-            let configuration = NSWorkspace.OpenConfiguration()
-            configuration.activates = true
-            NSWorkspace.shared.openApplication(at: url, configuration: configuration)
+            InstalledApps.launch(url)
         }
     }
 }
@@ -398,6 +451,27 @@ final class PalettePanel: NSPanel {
     var onCancel: () -> Void = {}
     override var canBecomeKey: Bool { true }
     override func cancelOperation(_ sender: Any?) { onCancel() }
+
+    var onCommandTap: () -> Void = {}
+    private var commandDownAt: TimeInterval?
+
+    // Cmd만 짧게 눌렀다 뗀 때만 센다. Cmd+Tab이나 Cmd+클릭은 세지 않는다.
+    override func sendEvent(_ event: NSEvent) {
+        switch event.type {
+        case .flagsChanged:
+            let flags = event.modifierFlags.intersection([.command, .shift, .option, .control])
+            if flags == .command {
+                commandDownAt = event.timestamp
+            } else {
+                if flags.isEmpty, let start = commandDownAt, event.timestamp - start < 0.4 { onCommandTap() }
+                commandDownAt = nil
+            }
+        case .keyDown, .leftMouseDown, .rightMouseDown: commandDownAt = nil
+        default: break
+        }
+        super.sendEvent(event)
+    }
+    func forgetCommand() { commandDownAt = nil }
 }
 
 // 그림자 자리로 둔 투명한 테두리를 눌러도 바깥을 누른 것처럼 닫는다.
@@ -416,6 +490,11 @@ final class Palette {
     private let cell: CGFloat = 58, padding: CGFloat = 10
     private let shadowRoom = App.shadowRoom
     private(set) var isOpen = false
+    private var showsAll = false
+    private var items: [Item] = []
+    private var anchor = NSPoint.zero
+    private var content: NSScrollView?
+    var installed: [Item] = []
     var onChoose: (Item) -> Void = { _ in }
 
     var frame: NSRect { panel.frame.insetBy(dx: shadowRoom, dy: shadowRoom) }
@@ -427,47 +506,87 @@ final class Palette {
         panel.backgroundColor = .clear
         panel.hidesOnDeactivate = false
         panel.onCancel = { [weak self] in self?.close() }
+        panel.onCommandTap = { [weak self] in self?.toggleAll() }
         panel.hasShadow = false
         glass.cornerRadius = 22
         root.onClick = { [weak self] in self?.close() }
+        root.addSubview(glass)
         panel.contentView = root
     }
 
     func open(_ items: [Item], at point: NSPoint) {
-        guard !items.isEmpty, let screen = NSScreen.screens.first(where: { $0.frame.contains(point) }) ?? NSScreen.screens.first else { return }
-        let columns = min(items.count, max(3, Int(ceil(sqrt(Double(items.count) * 1.6)))))
+        self.items = items
+        anchor = point
+        showsAll = false
+        panel.forgetCommand()
+        present(items + [Item(kind: .more, title: "모든 앱")], columns: max(3, Int(ceil(sqrt(Double(items.count + 1) * 1.6)))))
+    }
+
+    func toggleAll() {
+        guard isOpen else { return }
+        if showsAll { return open(items, at: anchor) }
+        let shown = Set(items.map(\.key))
+        let rest = installed.filter { !shown.contains($0.key) }
+        guard !rest.isEmpty else { return }
+        showsAll = true
+        present(rest, columns: 8)
+    }
+
+    private func present(_ items: [Item], columns limit: Int) {
+        guard let screen = NSScreen.screens.first(where: { $0.frame.contains(anchor) }) ?? NSScreen.screens.first else { return }
+        let area = screen.visibleFrame.insetBy(dx: 6, dy: 6)
+        let columns = min(items.count, limit)
         let rows = (items.count + columns - 1) / columns
-        let grid = NSSize(width: CGFloat(columns) * cell, height: CGFloat(rows) * cell)
-        let size = NSSize(width: grid.width + padding * 2, height: grid.height + padding * 2)
-        let center = NSPoint(x: shadowRoom + size.width / 2, y: shadowRoom + size.height / 2)
+        let visibleRows = min(rows, 6, Int((area.height - padding * 2) / cell))
+        // 더 있으면 마지막 줄을 반만 보여 스크롤된다는 것을 알린다.
+        let height = rows > visibleRows ? padding + (CGFloat(visibleRows) - 0.5) * cell : CGFloat(rows) * cell + padding * 2
+        let size = NSSize(width: CGFloat(columns) * cell + padding * 2, height: height)
+        let list = NSView(frame: NSRect(x: 0, y: 0, width: size.width, height: CGFloat(rows) * cell + padding * 2))
 
         // 커서가 아이콘 묶음 가운데에 오게 하되 화면 밖으로는 나가지 않는다.
-        let area = screen.visibleFrame.insetBy(dx: 6, dy: 6)
-        let origin = NSPoint(x: min(max(point.x - size.width / 2, area.minX), area.maxX - size.width),
-                             y: min(max(point.y - size.height / 2, area.minY), area.maxY - size.height))
+        let origin = NSPoint(x: min(max(anchor.x - size.width / 2, area.minX), area.maxX - size.width),
+                             y: min(max(anchor.y - size.height / 2, area.minY), area.maxY - size.height))
+        let bar = NSRect(x: shadowRoom, y: shadowRoom, width: size.width, height: size.height)
+        // 열려 있었으면 지금 크기에서 이어서 커지고 줄어든다.
+        let previous = isOpen ? panel.convertToScreen(glass.frame) : nil
         panel.setFrame(NSRect(origin: origin, size: size).insetBy(dx: -shadowRoom, dy: -shadowRoom), display: false)
+        glass.frame = previous.map { panel.convertFromScreen($0).intersection(root.bounds) } ?? bar.insetBy(dx: size.width * 0.3, dy: size.height * 0.3)
 
-        root.subviews.forEach { $0.removeFromSuperview() }
-        root.addSubview(glass)
+        let scroll = NSScrollView(frame: bar)
+        scroll.drawsBackground = false
+        scroll.automaticallyAdjustsContentInsets = false
+        scroll.verticalScrollElasticity = rows > visibleRows ? .allowed : .none
+        scroll.horizontalScrollElasticity = .none
+        scroll.wantsLayer = true
+        scroll.layer?.cornerRadius = glass.cornerRadius
+        scroll.layer?.masksToBounds = true
+        scroll.documentView = list
+        content?.removeFromSuperview()
+        content = scroll
+        root.addSubview(scroll)
+        scroll.contentView.scroll(to: NSPoint(x: 0, y: list.frame.height - size.height))
+        scroll.reflectScrolledClipView(scroll.contentView)
+
+        let center = NSPoint(x: size.width / 2, y: list.frame.height - size.height / 2)
         for (index, item) in items.enumerated() {
             let row = index / columns
             let inRow = min(columns, items.count - row * columns)
-            let left = center.x - CGFloat(inRow) * cell / 2
-            let frame = NSRect(x: left + CGFloat(index % columns) * cell, y: shadowRoom + size.height - padding - CGFloat(row + 1) * cell, width: cell, height: cell)
+            // 모든 앱은 줄을 맞춰 왼쪽부터, 작은 팔레트는 가운데로 모은다.
+            let left = showsAll ? padding : center.x - CGFloat(inRow) * cell / 2
+            let frame = NSRect(x: left + CGFloat(index % columns) * cell, y: list.frame.height - padding - CGFloat(row + 1) * cell, width: cell, height: cell)
             let tile = TileView(item: item, frame: frame, inset: 5)
             tile.onOpen = { [weak self] tile in
-                self?.close()
-                self?.onChoose(tile.item)
+                guard let self else { return }
+                if tile.item.kind == .more { return toggleAll() }
+                close()
+                onChoose(tile.item)
             }
-            root.addSubview(tile)
-            let distance = hypot(frame.midX - center.x, frame.midY - center.y)
-            tile.unfold(from: center, delay: distance / 6000)
+            list.addSubview(tile)
+            if row < visibleRows { tile.unfold(from: center, delay: hypot(frame.midX - center.x, frame.midY - center.y) / 6000) }
         }
 
+        if !isOpen { panel.alphaValue = 0 }
         isOpen = true
-        let bar = NSRect(x: shadowRoom, y: shadowRoom, width: size.width, height: size.height)
-        glass.frame = bar.insetBy(dx: size.width * 0.3, dy: size.height * 0.3)
-        panel.alphaValue = 0
         panel.makeKeyAndOrderFront(nil)
         NSAnimationContext.runAnimationGroup {
             $0.duration = 0.18
@@ -589,7 +708,10 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         apply(RealDock.items(), animated: false)
         panel.orderFrontRegardless()
 
-        palette.onChoose = { [weak self] item in self?.tiles[item.key]?.open() }
+        palette.onChoose = { [weak self] item in
+            if let tile = self?.tiles[item.key] { tile.open() } else if let url = item.url { InstalledApps.launch(url) }
+        }
+        rescanInstalled()
         trigger.isEnabled = UserDefaults.standard.object(forKey: "paletteOnCommandClick") as? Bool ?? true
         trigger.onClick = { [weak self] point, command in
             guard let self else { return false }
@@ -597,6 +719,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let onBar = panel.convertToScreen(glass.frame).contains(point)
             if command && !onBar {
                 palette.open(items.filter { $0.kind == .app }, at: point)
+                rescanInstalled()
                 return true
             }
             palette.close()
@@ -631,6 +754,14 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) { RealDock.autohide = originalAutohide }
+
+    private func rescanInstalled() {
+        queue.async { [weak self] in
+            let found = InstalledApps.scan()
+            found.compactMap(\.url).forEach { _ = InstalledApps.icon($0) }
+            DispatchQueue.main.async { self?.palette.installed = found }
+        }
+    }
 
     private func refresh() {
         queue.async { [weak self] in
