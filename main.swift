@@ -1,6 +1,8 @@
 import AppKit
 import ApplicationServices
+import Combine
 import ServiceManagement
+import SwiftUI
 
 struct Item: Equatable {
     enum Kind { case app, file, separator, trash, more }
@@ -312,9 +314,9 @@ final class TileView: NSView {
                 NSColor.labelColor.withAlphaComponent(0.08).setFill()
                 NSBezierPath(roundedRect: rect.insetBy(dx: 10, dy: 10), xRadius: 19, yRadius: 19).fill()
                 NSColor.labelColor.withAlphaComponent(0.55).setFill()
-                for bar in [NSRect(x: 47, y: 32, width: 6, height: 36), NSRect(x: 32, y: 47, width: 36, height: 6)] {
-                    NSBezierPath(roundedRect: bar, xRadius: 3, yRadius: 3).fill()
-                }
+                let plus = NSBezierPath(roundedRect: NSRect(x: 47, y: 32, width: 6, height: 36), xRadius: 3, yRadius: 3)
+                plus.appendRoundedRect(NSRect(x: 32, y: 47, width: 36, height: 6), xRadius: 3, yRadius: 3)
+                plus.fill()
                 return true
             }
         case .trash: image = NSImage(named: TileView.trashIsEmpty ? NSImage.trashEmptyName : NSImage.trashFullName)
@@ -424,7 +426,7 @@ final class TileView: NSView {
         add("열기", #selector(choose))
         if item.kind != .trash { add("Finder에서 보기", #selector(reveal)) }
         if item.kind == .app {
-            add(Favorites.paths.contains(item.key) ? "팔레트 즐겨찾기에서 빼기" : "팔레트 즐겨찾기에 추가", #selector(toggleFavorite))
+            add(Favorites.paths.contains(item.key) ? "즐겨찾기에서 빼기" : "즐겨찾기에 추가", #selector(toggleFavorite))
         }
         if item.kind == .app, let app = runningApp {
             menu.addItem(.separator())
@@ -491,26 +493,26 @@ final class PalettePanel: NSPanel {
     override var canBecomeKey: Bool { true }
     override func cancelOperation(_ sender: Any?) { onCancel() }
 
-    var onCommandTap: () -> Void = {}
-    private var commandDownAt: TimeInterval?
+    var onExpandTap: () -> Void = {}
+    private var expandDownAt: TimeInterval?
 
-    // Cmd만 짧게 눌렀다 뗀 때만 센다. Cmd+Tab이나 Cmd+클릭은 세지 않는다.
+    // 정한 키만 짧게 눌렀다 뗀 때만 센다. Cmd+Tab이나 Cmd+클릭은 세지 않는다.
     override func sendEvent(_ event: NSEvent) {
         switch event.type {
         case .flagsChanged:
-            let flags = event.modifierFlags.intersection([.command, .shift, .option, .control])
-            if flags == .command {
-                commandDownAt = event.timestamp
+            let flags = event.modifierFlags.intersection(Preferences.usable)
+            if !flags.isEmpty, flags == Preferences.shared.expandKey {
+                expandDownAt = event.timestamp
             } else {
-                if flags.isEmpty, let start = commandDownAt, event.timestamp - start < 0.4 { onCommandTap() }
-                commandDownAt = nil
+                if flags.isEmpty, let start = expandDownAt, event.timestamp - start < 0.4 { onExpandTap() }
+                expandDownAt = nil
             }
-        case .keyDown, .leftMouseDown, .rightMouseDown: commandDownAt = nil
+        case .keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown: expandDownAt = nil
         default: break
         }
         super.sendEvent(event)
     }
-    func forgetCommand() { commandDownAt = nil }
+    func forgetTap() { expandDownAt = nil }
 }
 
 // 그림자 자리로 둔 투명한 테두리를 눌러도 바깥을 누른 것처럼 닫는다.
@@ -545,7 +547,7 @@ final class Palette {
         panel.backgroundColor = .clear
         panel.hidesOnDeactivate = false
         panel.onCancel = { [weak self] in self?.close() }
-        panel.onCommandTap = { [weak self] in self?.toggleAll() }
+        panel.onExpandTap = { [weak self] in self?.toggleAll() }
         panel.hasShadow = false
         glass.cornerRadius = 22
         root.onClick = { [weak self] in self?.close() }
@@ -557,7 +559,7 @@ final class Palette {
         self.items = items
         anchor = point
         showsAll = false
-        panel.forgetCommand()
+        panel.forgetTap()
         presentCompact()
     }
 
@@ -572,9 +574,10 @@ final class Palette {
         present(items + [Item(kind: .more, title: "모든 앱")], columns: max(3, Int(ceil(sqrt(Double(items.count + 1) * 1.6)))), refreshing: refreshing)
     }
 
+    // 첫 화면에 있는 앱은 빼되, 즐겨찾기는 늘 맨 위에 둔다.
     private var rest: [Item] {
-        let shown = Set(items.map(\.key))
-        return installed.filter { !shown.contains($0.key) }
+        let shown = Set(items.map(\.key)).subtracting(Favorites.paths)
+        return Favorites.first(installed.filter { !shown.contains($0.key) })
     }
 
     func toggleAll() {
@@ -664,15 +667,14 @@ final class Palette {
     }
 }
 
-// MARK: Cmd+클릭
+// MARK: 여는 클릭
 
 final class ClickTrigger {
-    var isEnabled = true
     // true를 돌려주면 클릭을 아래 앱에 넘기지 않는다.
-    var onClick: (_ point: NSPoint, _ command: Bool) -> Bool = { _, _ in false }
+    var onClick: (_ point: NSPoint, _ opens: Bool) -> Bool = { _, _ in false }
     private var tap: CFMachPort?
     private var monitor: Any?
-    private var swallowUp = false
+    private var swallowed = Set<Int>()
 
     // 클릭을 가로채려면 손쉬운 사용 권한이 필요하다. 없으면 지켜보기만 해서 클릭이 아래 앱에도 전달된다.
     func install() {
@@ -681,16 +683,15 @@ final class ClickTrigger {
             if let monitor { NSEvent.removeMonitor(monitor) }
             monitor = nil
         } else if monitor == nil {
-            monitor = NSEvent.addGlobalMonitorForEvents(matching: .leftMouseDown) { [weak self] event in
-                guard let self else { return }
-                let flags = event.modifierFlags.intersection([.command, .shift, .option, .control])
-                _ = onClick(NSEvent.mouseLocation, isEnabled && flags == .command)
+            monitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]) { [weak self] event in
+                _ = self?.onClick(NSEvent.mouseLocation, Preferences.shared.opens(event.buttonNumber, event.modifierFlags))
             }
         }
     }
 
     private func installTap() {
-        let mask = CGEventMask(1 << CGEventType.leftMouseDown.rawValue | 1 << CGEventType.leftMouseUp.rawValue)
+        let types: [CGEventType] = [.leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp, .otherMouseDown, .otherMouseUp]
+        let mask = types.reduce(CGEventMask(0)) { $0 | 1 << $1.rawValue }
         tap = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap, eventsOfInterest: mask, callback: { _, type, event, info in
             let trigger = Unmanaged<ClickTrigger>.fromOpaque(info!).takeUnretainedValue()
             return trigger.handle(type, event) ? nil : Unmanaged.passUnretained(event)
@@ -699,20 +700,161 @@ final class ClickTrigger {
         CFRunLoopAddSource(CFRunLoopGetMain(), CFMachPortCreateRunLoopSource(nil, tap, 0), .commonModes)
     }
 
-    private func handle(_ type: CGEventType, _ event: CGEvent) -> Bool {
+    func handle(_ type: CGEventType, _ event: CGEvent) -> Bool {
+        let button = Int(event.getIntegerValueField(.mouseEventButtonNumber))
         switch type {
         case .tapDisabledByTimeout, .tapDisabledByUserInput:
             if let tap { CGEvent.tapEnable(tap: tap, enable: true) }
             return false
-        case .leftMouseDown:
-            let flags = event.flags.intersection([.maskCommand, .maskShift, .maskAlternate, .maskControl])
-            swallowUp = onClick(event.unflippedLocation, isEnabled && flags == .maskCommand)
-            return swallowUp
-        case .leftMouseUp:
-            defer { swallowUp = false }
-            return swallowUp
+        case .leftMouseDown, .rightMouseDown, .otherMouseDown:
+            let flags = NSEvent.ModifierFlags(rawValue: UInt(event.flags.rawValue))
+            guard onClick(event.unflippedLocation, Preferences.shared.opens(button, flags)) else { return false }
+            swallowed.insert(button)
+            return true
+        case .leftMouseUp, .rightMouseUp, .otherMouseUp:
+            return swallowed.remove(button) != nil
         default: return false
         }
+    }
+}
+
+// MARK: 환경설정
+
+final class Preferences: ObservableObject {
+    static let shared = Preferences()
+    static let usable: NSEvent.ModifierFlags = [.control, .option, .shift, .command]
+    static let keys: [(flag: NSEvent.ModifierFlags, symbol: String, name: String)] = [
+        (.control, "⌃", "Control"), (.option, "⌥", "Option"), (.shift, "⇧", "Shift"), (.command, "⌘", "Command")]
+    static let buttons = ["왼쪽 클릭", "오른쪽 클릭", "가운데 클릭"]
+
+    private let store = UserDefaults.standard
+
+    @Published var paletteIsOn: Bool { didSet { store.set(paletteIsOn, forKey: "paletteOnCommandClick") } }
+    @Published private(set) var openKeys: NSEvent.ModifierFlags { didSet { store.set(openKeys.rawValue, forKey: "openKeys") } }
+    @Published var openButton: Int {
+        didSet {
+            store.set(openButton, forKey: "openButton")
+            if openButton != 2 && openKeys.isEmpty { openKeys = .command }
+        }
+    }
+    // 비어 있으면 쓰지 않는다.
+    @Published var expandKey: NSEvent.ModifierFlags { didSet { store.set(expandKey.rawValue, forKey: "expandKey") } }
+
+    private init() {
+        let store = UserDefaults.standard
+        func keys(_ name: String) -> NSEvent.ModifierFlags {
+            (store.object(forKey: name) as? UInt).map { NSEvent.ModifierFlags(rawValue: $0).intersection(Self.usable) } ?? .command
+        }
+        paletteIsOn = store.object(forKey: "paletteOnCommandClick") as? Bool ?? true
+        let button = store.integer(forKey: "openButton")
+        openButton = Self.buttons.indices.contains(button) ? button : 0
+        openKeys = keys("openKeys")
+        expandKey = keys("expandKey")
+        if openButton != 2 && openKeys.isEmpty { openKeys = .command }
+    }
+
+    // 왼쪽·오른쪽 클릭은 키 없이 쓰면 모든 클릭을 가로채므로 하나는 남긴다.
+    func canRemove(_ key: NSEvent.ModifierFlags) -> Bool { openButton == 2 || openKeys != key }
+
+    func toggleOpenKey(_ key: NSEvent.ModifierFlags) {
+        if !openKeys.contains(key) { openKeys.insert(key) } else if canRemove(key) { openKeys.remove(key) }
+    }
+
+    func opens(_ button: Int, _ flags: NSEvent.ModifierFlags) -> Bool {
+        paletteIsOn && button == openButton && flags.intersection(Self.usable) == openKeys
+    }
+
+    var openDescription: String {
+        (Self.keys.filter { openKeys.contains($0.flag) }.map(\.name) + [Self.buttons[openButton]]).joined(separator: "+")
+    }
+}
+
+enum LoginItem {
+    static var isOn: Bool { SMAppService.mainApp.status == .enabled }
+
+    static func set(_ on: Bool) {
+        do {
+            if on { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
+            if SMAppService.mainApp.status == .requiresApproval { SMAppService.openSystemSettingsLoginItems() }
+        } catch {
+            let alert = NSAlert()
+            alert.messageText = on ? "자동 실행을 켜지 못했어요" : "자동 실행을 끄지 못했어요"
+            alert.informativeText = "시스템 설정의 로그인 항목에서 바꿔 주세요."
+            alert.runModal()
+        }
+    }
+}
+
+struct PreferencesView: View {
+    @ObservedObject var preferences = Preferences.shared
+    @State private var trusted = AXIsProcessTrusted()
+    @State private var login = LoginItem.isOn
+    private let tick = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
+
+    var body: some View {
+        Form {
+            Section {
+                Toggle("클릭으로 팔레트 열기", isOn: $preferences.paletteIsOn)
+                Group {
+                    LabeledContent("함께 누를 키") {
+                        HStack(spacing: 6) {
+                            ForEach(Preferences.keys, id: \.name) { key in
+                                Toggle(key.symbol, isOn: Binding(get: { preferences.openKeys.contains(key.flag) },
+                                                                set: { _ in preferences.toggleOpenKey(key.flag) }))
+                                    .toggleStyle(.button)
+                                    .accessibilityLabel(key.name)
+                                    .help(key.name)
+                            }
+                        }
+                    }
+                    Picker("마우스 버튼", selection: $preferences.openButton) {
+                        ForEach(Preferences.buttons.indices, id: \.self) { Text(Preferences.buttons[$0]) }
+                    }
+                }
+                .disabled(!preferences.paletteIsOn)
+            } header: {
+                Text("앱 팔레트")
+            } footer: {
+                note(openNote)
+            }
+
+            Section {
+                Picker("모든 앱 펼치기", selection: Binding(get: { preferences.expandKey.rawValue },
+                                                          set: { preferences.expandKey = .init(rawValue: $0) })) {
+                    ForEach(Preferences.keys, id: \.name) { Text("\($0.name) 한 번 누르기").tag($0.flag.rawValue) }
+                    Text("키 쓰지 않기").tag(UInt(0))
+                }
+            } footer: {
+                note("팔레트가 열려 있을 때 눌러 주세요. 팔레트의 + 버튼으로도 펼칠 수 있어요.")
+            }
+
+            Section("일반") {
+                Toggle("로그인할 때 자동 실행", isOn: Binding(get: { login }, set: { LoginItem.set($0); login = LoginItem.isOn }))
+                LabeledContent("손쉬운 사용 권한") {
+                    if trusted { Text("켜짐") } else { Button("권한 켜기…") { App.askPermission() } }
+                }
+            }
+        }
+        .formStyle(.grouped)
+        .frame(width: 440)
+        .fixedSize(horizontal: false, vertical: true)
+        .onReceive(tick) { _ in
+            trusted = AXIsProcessTrusted()
+            login = LoginItem.isOn
+        }
+    }
+
+    private var openNote: String {
+        guard preferences.paletteIsOn else { return "팔레트를 열려면 켜 주세요." }
+        if !trusted { return "\(preferences.openDescription)으로 열어요. 권한을 켜기 전에는 클릭이 아래 앱에도 전달돼요." }
+        if preferences.openButton == 0 && preferences.openKeys == .command {
+            return "\(preferences.openDescription)으로 열어요. 같은 클릭으로 링크를 새 탭에 여는 기능은 쓸 수 없어요."
+        }
+        return "\(preferences.openDescription)으로 열어요."
+    }
+
+    private func note(_ text: String) -> some View {
+        Text(text).font(.callout).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
@@ -735,7 +877,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let palette = Palette()
     private let trigger = ClickTrigger()
     private var menuIsOpen = false
-    private var paletteItems: [Item] { Favorites.first(items.filter { $0.kind == .app }) }
+    private var paletteItems: [Item] { items.filter { $0.kind == .app } }
     private let queue = DispatchQueue(label: "sidedock.refresh", qos: .userInteractive)
     private var items: [Item] = []
     private var tiles: [String: TileView] = [:]
@@ -745,6 +887,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var signals: [DispatchSourceSignal] = []
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        installMainMenu()
         originalAutohide = RealDock.autohide
         RealDock.autohide = true
 
@@ -769,13 +912,12 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if let tile = self?.tiles[item.key] { tile.open() } else if let url = item.url { InstalledApps.launch(url) }
         }
         rescanInstalled()
-        trigger.isEnabled = UserDefaults.standard.object(forKey: "paletteOnCommandClick") as? Bool ?? true
-        trigger.onClick = { [weak self] point, command in
+        trigger.onClick = { [weak self] point, opens in
             guard let self else { return false }
             // 메뉴가 팔레트 밖으로 나와 있을 때 메뉴를 고른 클릭으로 닫히지 않게 한다.
             if menuIsOpen || palette.isOpen && palette.frame.contains(point) { return false }
             let onBar = panel.convertToScreen(glass.frame).contains(point)
-            if command && !onBar {
+            if opens && !onBar {
                 palette.open(paletteItems, at: point)
                 rescanInstalled()
                 return true
@@ -923,34 +1065,45 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             menu.addItem(withTitle: "손쉬운 사용 권한 켜기…", action: #selector(askPermission), keyEquivalent: "").target = self
             menu.addItem(.separator())
         }
-        let click = menu.addItem(withTitle: "Cmd+클릭으로 앱 팔레트 열기", action: #selector(togglePalette), keyEquivalent: "")
-        click.target = self
-        click.state = trigger.isEnabled ? .on : .off
-        let login = menu.addItem(withTitle: "로그인할 때 자동 실행", action: #selector(toggleLogin), keyEquivalent: "")
-        login.target = self
-        login.state = SMAppService.mainApp.status == .enabled ? .on : .off
+        menu.addItem(withTitle: "환경설정…", action: #selector(showPreferences), keyEquivalent: "").target = self
         menu.addItem(.separator())
         menu.addItem(withTitle: "종료하고 원래 Dock으로 돌아가기", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
     }
 
-    @objc private func togglePalette() {
-        trigger.isEnabled.toggle()
-        UserDefaults.standard.set(trigger.isEnabled, forKey: "paletteOnCommandClick")
+    private lazy var preferencesWindow: NSWindow = {
+        let window = NSWindow(contentViewController: NSHostingController(rootView: PreferencesView()))
+        window.title = "SideDock 환경설정"
+        window.styleMask = [.titled, .closable]
+        window.isReleasedWhenClosed = false
+        window.center()
+        return window
+    }()
+
+    @objc private func showPreferences() {
+        NSApp.activate()
+        preferencesWindow.makeKeyAndOrderFront(nil)
     }
 
-    @objc private func toggleLogin() {
-        do {
-            if SMAppService.mainApp.status == .enabled { try SMAppService.mainApp.unregister() }
-            else { try SMAppService.mainApp.register() }
-            if SMAppService.mainApp.status == .requiresApproval { SMAppService.openSystemSettingsLoginItems() }
-        } catch {
-            NSApp.activate()
-            NSAlert(error: error).runModal()
-        }
+    // 켜져 있는 SideDock을 Finder에서 다시 열면 환경설정을 보여 준다.
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        showPreferences()
+        return false
     }
 
-    @objc private func askPermission() {
+    @objc private func askPermission() { Self.askPermission() }
+    static func askPermission() {
         AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary)
+    }
+
+    // 메뉴 막대는 안 보여도 Cmd+W로 환경설정을 닫을 수 있어야 한다.
+    private func installMainMenu() {
+        let file = NSMenu(title: "파일")
+        file.addItem(withTitle: "닫기", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        let holder = NSMenuItem()
+        holder.submenu = file
+        let main = NSMenu()
+        main.addItem(holder)
+        NSApp.mainMenu = main
     }
 }
 
