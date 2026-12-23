@@ -18,7 +18,21 @@
 
 ## 설치
 
-Apple Silicon Mac, macOS 26 이상, Xcode Command Line Tools가 필요합니다.
+Apple Silicon Mac, macOS 26 이상, Node.js 18 이상이 필요합니다.
+
+```bash
+npx github:dong-park/SideDock
+```
+
+`~/Applications`에 설치하고 바로 실행합니다. 업데이트할 때도 같은 명령을 씁니다. 처음 설치했으면 메뉴 막대의 닥스훈트 아이콘을 누르고 「손쉬운 사용 권한 켜기…」를 고르세요.
+
+Apple의 공증을 받지 않은 앱입니다. 설치 스크립트는 [install.mjs](install.mjs)에서 볼 수 있습니다.
+
+지우려면 SideDock을 종료하고 `~/Applications/SideDock.app`을 휴지통에 넣으세요.
+
+### 직접 빌드하기
+
+Xcode Command Line Tools가 필요합니다.
 
 ```bash
 git clone https://github.com/dong-park/SideDock.git
@@ -46,7 +60,7 @@ open ~/Applications/SideDock.app
 ## 알아 둘 점
 
 - 권한을 켜면 팔레트가 `Cmd+클릭`을 가져갑니다. 링크를 새 탭으로 여는 `Cmd+클릭`을 계속 쓰려면 환경설정에서 여는 클릭을 바꾸세요.
-- 다시 빌드하면 손쉬운 사용 권한이 풀릴 수 있습니다. 시스템 설정 목록에서 SideDock을 지우고 다시 켜세요.
+- 직접 다시 빌드하면 손쉬운 사용 권한이 풀릴 수 있습니다. 시스템 설정 목록에서 SideDock을 지우고 다시 켜세요.
 - 강제 종료해서 진짜 Dock이 숨은 채로 남으면 `Option+Cmd+D`를 누르세요.
 - 진짜 Dock의 자동 숨김을 바꿀 때 macOS 비공개 함수를 씁니다. macOS가 업데이트되면 동작하지 않을 수 있습니다.
 

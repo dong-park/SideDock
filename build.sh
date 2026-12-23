@@ -1,8 +1,8 @@
 #!/bin/bash
-# 빌드해서 ~/Applications/SideDock.app 에 넣는다.
+# 빌드해서 ~/Applications/SideDock.app 에 넣는다. APP 으로 다른 자리를 정할 수 있다.
 set -euo pipefail
 cd "$(dirname "$0")"
-APP="$HOME/Applications/SideDock.app"
+APP="${APP:-$HOME/Applications/SideDock.app}"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp AppIcon.icns "$APP/Contents/Resources/"
 cat > "$APP/Contents/Info.plist" <<'P'
@@ -19,6 +19,7 @@ cat > "$APP/Contents/Info.plist" <<'P'
 <key>LSMinimumSystemVersion</key><string>26.0</string>
 </dict></plist>
 P
+plutil -replace CFBundleShortVersionString -string "$(plutil -extract version raw package.json)" "$APP/Contents/Info.plist"
 swiftc -O -swift-version 5 -target arm64-apple-macosx26.0 main.swift -o "$APP/Contents/MacOS/SideDock"
 # 고정된 인증서로 서명해야 다시 빌드해도 손쉬운 사용 권한이 유지된다. 인증서가 없으면 임시 서명을 쓴다.
 SIGN="$HOME/.config/sidedock"
