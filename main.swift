@@ -808,6 +808,8 @@ final class Preferences: ObservableObject {
     // 비어 있으면 쓰지 않는다.
     @Published var expandKey: NSEvent.ModifierFlags { didSet { store.set(expandKey.rawValue, forKey: "expandKey") } }
 
+    @Published var showsBar: Bool { didSet { store.set(showsBar, forKey: "showsBar") } }
+    @Published var hidesDock: Bool { didSet { store.set(hidesDock, forKey: "hidesDock") } }
     @Published var cursorFollows: Bool { didSet { store.set(cursorFollows, forKey: "cursorFollows") } }
 
     private init() {
@@ -815,6 +817,8 @@ final class Preferences: ObservableObject {
         func keys(_ name: String) -> NSEvent.ModifierFlags {
             (store.object(forKey: name) as? UInt).map { NSEvent.ModifierFlags(rawValue: $0).intersection(Self.usable) } ?? .command
         }
+        showsBar = store.bool(forKey: "showsBar")
+        hidesDock = store.bool(forKey: "hidesDock")
         cursorFollows = store.bool(forKey: "cursorFollows")
         paletteIsOn = store.object(forKey: "paletteOnCommandClick") as? Bool ?? true
         let button = store.integer(forKey: "openButton")
@@ -905,6 +909,15 @@ struct PreferencesView: View {
                 Text("모니터 여러 대")
             } footer: {
                 note("다른 모니터에 있는 앱으로 바꾸면 그 화면 한가운데로 커서를 옮겨요.")
+            }
+
+            Section {
+                Toggle("화면 오른쪽에 막대 보이기", isOn: $preferences.showsBar)
+                Toggle("원래 Dock 숨기기", isOn: $preferences.hidesDock)
+            } header: {
+                Text("막대와 Dock")
+            } footer: {
+                note("SideDock을 종료하면 원래 Dock은 처음 상태로 돌아가요.")
             }
 
             Section("일반") {
@@ -1011,13 +1024,12 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var generation = 0
     private var trashWasEmpty = true
     private var originalAutohide = false
+    private var subscriptions = Set<AnyCancellable>()
     private var signals: [DispatchSourceSignal] = []
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         installMainMenu()
         originalAutohide = RealDock.autohide
-        RealDock.autohide = true
-
         panel.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.dockWindow)))
         panel.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle]
         panel.isOpaque = false
@@ -1035,7 +1047,14 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         statusItem.menu = menu
 
         apply(RealDock.items(), animated: false)
-        panel.orderFrontRegardless()
+        Preferences.shared.$showsBar.sink { [weak self] shows in
+            App.label.hide(after: 0)
+            if shows { self?.panel.orderFrontRegardless() } else { self?.panel.orderOut(nil) }
+        }.store(in: &subscriptions)
+        Preferences.shared.$hidesDock.sink { [weak self] hides in
+            guard let self else { return }
+            RealDock.autohide = hides || originalAutohide
+        }.store(in: &subscriptions)
 
         palette.onChoose = { [weak self] item in
             if let tile = self?.tiles[item.key] { tile.open() } else if let url = item.url { InstalledApps.launch(url) }
@@ -1045,7 +1064,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             guard let self else { return false }
             // 메뉴가 팔레트 밖으로 나와 있을 때 메뉴를 고른 클릭으로 닫히지 않게 한다.
             if menuIsOpen || palette.isOpen && palette.frame.contains(point) { return false }
-            let onBar = panel.convertToScreen(glass.frame).contains(point)
+            let onBar = panel.isVisible && panel.convertToScreen(glass.frame).contains(point)
             if opens && !onBar {
                 palette.open(paletteItems, at: point)
                 rescanInstalled()
@@ -1199,7 +1218,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         menu.addItem(withTitle: "환경설정…", action: #selector(showPreferences), keyEquivalent: "").target = self
         menu.addItem(.separator())
-        menu.addItem(withTitle: "종료하고 원래 Dock으로 돌아가기", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
+        menu.addItem(withTitle: "SideDock 종료", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
     }
 
     private lazy var preferencesWindow: NSWindow = {
