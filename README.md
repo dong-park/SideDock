@@ -4,7 +4,7 @@
 
 `Cmd+클릭`하면 커서 자리에 앱 팔레트가 펼쳐지는 macOS 앱입니다. Dock까지 커서를 옮기지 않고 앱을 바꾸거나 엽니다.
 
-<img src="docs/palette.png" width="600" alt="커서 자리에 펼쳐진 앱 팔레트">
+<img src="docs/demo.gif" width="660" alt="Cmd+클릭으로 팔레트를 열고, Cmd를 한 번 톡 눌러 모든 앱을 펼친 뒤 계산기를 실행하는 모습">
 
 ## 기능
 
