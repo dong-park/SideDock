@@ -866,6 +866,8 @@ enum MenuBarIcon {
         let image = NSImage(size: NSSize(width: 20, height: 20), flipped: false) { rect in
             let scale = NSAffineTransform()
             scale.scale(by: rect.width / 24)
+            // 귀가 아래로 늘어져 있어 1포인트 내려야 옆 아이콘과 가운데가 맞는다.
+            scale.translateX(by: 0, yBy: -1.2)
             scale.concat()
             func point(_ x: CGFloat, _ y: CGFloat) -> NSPoint { NSPoint(x: x, y: y) }
 
