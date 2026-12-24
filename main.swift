@@ -997,6 +997,107 @@ enum MenuBarIcon {
     }()
 }
 
+// MARK: 업데이트
+
+final class Updater {
+    private struct Release: Decodable { let tag_name: String }
+    private struct Failure: Error {}
+
+    private static let latest = URL(string: "https://api.github.com/repos/dong-park/SideDock/releases/latest")!
+    private static let downloads = URL(string: "https://github.com/dong-park/SideDock/releases/download")!
+    // install.mjs 와 같은 조건이다. 다른 인증서로 서명된 앱은 설치하지 않는다.
+    private static let requirement = #"identifier "com.dongpark.sidedock" and certificate leaf = H"58c831139c9f2c7fb715945ea9600e79fc7f7e32""#
+
+    private(set) var available: String?
+    private(set) var isInstalling = false
+    private var lastCheck = Date.distantPast
+
+    // 확인에 실패하면 한 시간 뒤에 다시 해 본다. 성공하면 하루 동안 쉰다.
+    func start() {
+        let timer = Timer(timeInterval: 3600, repeats: true) { [weak self] _ in Task { @MainActor in await self?.check() } }
+        timer.tolerance = 300
+        RunLoop.main.add(timer, forMode: .common)
+        Task { @MainActor in await check() }
+    }
+
+    @MainActor private func check() async {
+        guard Date().timeIntervalSince(lastCheck) > 86_000,
+              let data = try? await Self.fetch(Self.latest),
+              let release = try? JSONDecoder().decode(Release.self, from: data) else { return }
+        lastCheck = Date()
+        let version = String(release.tag_name.drop { $0 == "v" })
+        available = Self.isNewer(version, than: Self.version(of: Bundle.main.bundleURL) ?? "0") ? version : nil
+    }
+
+    func install() {
+        guard let version = available, !isInstalling else { return }
+        isInstalling = true
+        Task { @MainActor in
+            do {
+                try await Self.replace(Bundle.main.bundleURL, with: version)
+                try Self.reopenAfterExit()
+                NSApp.terminate(nil)
+            } catch {
+                isInstalling = false
+                let alert = NSAlert()
+                alert.messageText = "업데이트하지 못했어요"
+                alert.informativeText = "쓰던 버전은 그대로 있어요. 인터넷 연결을 확인하고 다시 시도해 주세요."
+                alert.addButton(withTitle: "확인")
+                NSApp.activate()
+                alert.runModal()
+            }
+        }
+    }
+
+    static func isNewer(_ version: String, than current: String) -> Bool {
+        version.compare(current, options: .numeric) == .orderedDescending
+    }
+
+    private static func version(of app: URL) -> String? {
+        NSDictionary(contentsOf: app.appending(path: "Contents/Info.plist"))?["CFBundleShortVersionString"] as? String
+    }
+
+    private static func fetch(_ url: URL) async throws -> Data {
+        let (data, response) = try await URLSession.shared.data(for: URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData))
+        guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw Failure() }
+        return data
+    }
+
+    private static func replace(_ current: URL, with version: String) async throws {
+        let files = FileManager.default
+        // 이름만 맞바꿀 수 있게 같은 디스크에서 푼다.
+        let work = current.deletingLastPathComponent().appending(path: ".sidedock-\(UUID().uuidString)")
+        try files.createDirectory(at: work, withIntermediateDirectories: false)
+        defer { try? files.removeItem(at: work) }
+
+        let zip = work.appending(path: "SideDock.zip"), next = work.appending(path: "SideDock.app")
+        try await fetch(downloads.appending(path: "v\(version)/SideDock.zip")).write(to: zip)
+        let unzip = Process()
+        unzip.executableURL = URL(filePath: "/usr/bin/ditto")
+        unzip.arguments = ["-x", "-k", zip.path, work.path]
+        try unzip.run()
+        unzip.waitUntilExit()
+        guard unzip.terminationStatus == 0, isTrusted(next), Self.version(of: next) == version,
+              renamex_np(next.path, current.path, UInt32(RENAME_SWAP)) == 0 else { throw Failure() }
+    }
+
+    private static func isTrusted(_ app: URL) -> Bool {
+        var code: SecStaticCode?, rule: SecRequirement?
+        guard SecStaticCodeCreateWithPath(app as CFURL, [], &code) == errSecSuccess, let code,
+              SecRequirementCreateWithString(requirement as CFString, [], &rule) == errSecSuccess, let rule else { return false }
+        return SecStaticCodeCheckValidity(code, SecCSFlags(rawValue: kSecCSStrictValidate | kSecCSCheckAllArchitectures), rule) == errSecSuccess
+    }
+
+    // 정상 종료해야 숨겼던 Dock이 돌아온다. 다 꺼진 뒤에 새 앱을 연다.
+    private static func reopenAfterExit() throws {
+        let shell = Process()
+        shell.executableURL = URL(filePath: "/bin/sh")
+        shell.arguments = ["-c", #"while kill -0 "$1" 2>/dev/null; do sleep 0.1; done; exec open -g "$2""#, "sh",
+                           String(ProcessInfo.processInfo.processIdentifier), Bundle.main.bundlePath]
+        try shell.run()
+    }
+}
+
 // MARK: 앱
 
 final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
@@ -1017,6 +1118,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     private let palette = Palette()
     private let trigger = ClickTrigger()
+    private let updater = Updater()
     private var menuIsOpen = false
     private var paletteItems: [Item] { items.filter { $0.kind == .app } }
     private let queue = DispatchQueue(label: "sidedock.refresh", qos: .userInteractive)
@@ -1075,6 +1177,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return false
         }
         trigger.install()
+        updater.start()
         let center = NotificationCenter.default
         center.addObserver(forName: Favorites.changed, object: nil, queue: .main) { [weak self] _ in
             guard let self else { return }
@@ -1213,6 +1316,13 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
+        if updater.isInstalling {
+            menu.addItem(withTitle: "업데이트를 내려받는 중…", action: nil, keyEquivalent: "")
+            menu.addItem(.separator())
+        } else if let version = updater.available {
+            menu.addItem(withTitle: "\(version) 버전으로 업데이트", action: #selector(installUpdate), keyEquivalent: "").target = self
+            menu.addItem(.separator())
+        }
         if !AXIsProcessTrusted() {
             menu.addItem(withTitle: "손쉬운 사용 권한 켜기…", action: #selector(askPermission), keyEquivalent: "").target = self
             menu.addItem(.separator())
@@ -1241,6 +1351,8 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         showPreferences()
         return false
     }
+
+    @objc private func installUpdate() { updater.install() }
 
     @objc private func askPermission() { Self.askPermission() }
     static func askPermission() {
