@@ -725,7 +725,7 @@ final class ClickTrigger {
 final class CursorFollower {
     private var generation = 0
 
-    // 바뀐 앱의 창이 커서와 다른 모니터에 있으면 그 모니터 한가운데로 커서를 옮긴다.
+    // 바뀐 앱의 창이 커서와 다른 모니터에 있으면 그 창 한가운데로 커서를 옮긴다. 창이 화면 밖으로 나가 있으면 보이는 부분의 한가운데로 옮긴다.
     func follow(_ app: NSRunningApplication?) {
         guard Preferences.shared.cursorFollows, NSScreen.screens.count > 1,
               let app, app.activationPolicy == .regular else { return }
@@ -749,7 +749,8 @@ final class CursorFollower {
     static func target(window: NSRect, cursor: NSPoint, screens: [NSRect]) -> NSPoint? {
         func overlap(_ screen: NSRect) -> CGFloat { let shared = screen.intersection(window); return shared.width * shared.height }
         guard let screen = screens.max(by: { overlap($0) < overlap($1) }), overlap(screen) > 0, !screen.contains(cursor) else { return nil }
-        return NSPoint(x: screen.midX, y: screen.midY)
+        let visible = screen.intersection(window)
+        return NSPoint(x: visible.midX, y: visible.midY)
     }
 
     static func windowFrame(of pid: pid_t) -> NSRect? {
@@ -908,7 +909,7 @@ struct PreferencesView: View {
             } header: {
                 Text("모니터 여러 대")
             } footer: {
-                note("다른 모니터에 있는 앱으로 바꾸면 그 화면 한가운데로 커서를 옮겨요.")
+                note("다른 모니터에 있는 앱으로 바꾸면 그 앱 창 한가운데로 커서를 옮겨요.")
             }
 
             Section {
