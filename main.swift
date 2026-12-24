@@ -741,7 +741,7 @@ final class CursorFollower {
 
     // 바뀐 앱의 창이 커서와 다른 모니터에 있으면 그 창 한가운데로 커서를 옮긴다. 창이 화면 밖으로 나가 있으면 보이는 부분의 한가운데로 옮긴다.
     func follow(_ app: NSRunningApplication?) {
-        guard Preferences.shared.cursorFollows, NSScreen.screens.count > 1,
+        guard Preferences.shared.cursorMode == .follow, NSScreen.screens.count > 1,
               let app, app.activationPolicy == .regular else { return }
         generation += 1
         attempt(app.processIdentifier, generation, remaining: 15)
@@ -815,29 +815,22 @@ final class WindowPlacer {
     private let queue = DispatchQueue(label: "sidedock.place", qos: .userInteractive)
     private var generation = 0
     private var pid: pid_t?
-    // 고른 앱이 앞으로 나올 때까지는 어느 앱인지 모른다.
-    private var isStarting = false
 
     struct Request { let point: NSPoint, generation: Int }
 
     func begin(at point: NSPoint) -> Request {
         generation += 1
         pid = nil
-        isStarting = true
         return Request(point: point, generation: generation)
     }
 
-    // 창을 옮기는 앱이면 커서는 그대로 둔다. 그사이 다른 앱으로 넘어가면 옮기기를 그만둔다.
-    func owns(_ app: NSRunningApplication?) -> Bool {
-        if isStarting { return true }
-        if pid != nil, app?.processIdentifier == pid { return true }
-        if pid != nil { finish() }
-        return false
+    // 창을 기다리는 사이 다른 앱으로 넘어가면 옮기기를 그만둔다.
+    func activated(_ app: NSRunningApplication?) {
+        if let pid, app?.processIdentifier != pid { finish() }
     }
 
     func place(_ app: NSRunningApplication?, _ request: Request) {
         guard request.generation == generation else { return }
-        isStarting = false
         guard let app else { return finish() }
         pid = app.processIdentifier
         attempt(app.processIdentifier, request, until: Date().addingTimeInterval(10))
@@ -846,7 +839,6 @@ final class WindowPlacer {
     private func finish() {
         generation += 1
         pid = nil
-        isStarting = false
     }
 
     // 막 켜지는 앱은 창이 늦게 뜬다. 응답이 느린 앱을 기다리느라 클릭이 멎지 않게 창은 다른 스레드에서 읽는다.
@@ -866,8 +858,7 @@ final class WindowPlacer {
                 if !isFullScreen, let screen, let target = Self.target(window: frame, cursor: request.point, area: screen.visibleFrame) {
                     self.move(window, to: CursorFollower.flip(target), resizing: target.size != frame.size)
                 }
-                // 앞으로 나왔다는 알림이 조금 늦게 와도 커서가 튀지 않게 잠깐 더 기다린다.
-                DispatchQueue.main.asyncAfter(deadline: .now() + 1) { if request.generation == self.generation { self.finish() } }
+                self.finish()
             }
         }
     }
@@ -914,8 +905,8 @@ final class Preferences: ObservableObject {
 
     @Published var showsBar: Bool { didSet { store.set(showsBar, forKey: "showsBar") } }
     @Published var hidesDock: Bool { didSet { store.set(hidesDock, forKey: "hidesDock") } }
-    @Published var cursorFollows: Bool { didSet { store.set(cursorFollows, forKey: "cursorFollows") } }
-    @Published var appComesToCursor: Bool { didSet { store.set(appComesToCursor, forKey: "appComesToCursor") } }
+    enum CursorMode: String { case off, follow, summon }
+    @Published var cursorMode: CursorMode { didSet { store.set(cursorMode.rawValue, forKey: "cursorMode") } }
 
     private init() {
         let store = UserDefaults.standard
@@ -924,8 +915,8 @@ final class Preferences: ObservableObject {
         }
         showsBar = store.bool(forKey: "showsBar")
         hidesDock = store.bool(forKey: "hidesDock")
-        cursorFollows = store.bool(forKey: "cursorFollows")
-        appComesToCursor = store.bool(forKey: "appComesToCursor")
+        // 0.2.0 까지는 따라가기를 켜고 끄기만 했다.
+        cursorMode = store.string(forKey: "cursorMode").flatMap(CursorMode.init) ?? (store.bool(forKey: "cursorFollows") ? .follow : .off)
         paletteIsOn = store.object(forKey: "paletteOnCommandClick") as? Bool ?? true
         let button = store.integer(forKey: "openButton")
         openButton = Self.buttons.indices.contains(button) ? button : 0
@@ -1010,18 +1001,16 @@ struct PreferencesView: View {
             }
 
             Section {
-                Toggle(isOn: $preferences.cursorFollows) {
-                    Text("커서도 앱을 따라가기")
-                    Text("다른 모니터에 있는 앱으로 바꾸면 그 앱 창 한가운데로 커서를 옮겨요.")
+                Picker("앱을 바꿀 때", selection: $preferences.cursorMode) {
+                    Text("그대로 두기").tag(Preferences.CursorMode.off)
+                    Text("커서도 앱을 따라가기").tag(Preferences.CursorMode.follow)
+                    Text("커서 위로 앱 띄우기").tag(Preferences.CursorMode.summon)
                 }
-                Toggle(isOn: $preferences.appComesToCursor) {
-                    Text("커서 위로 앱 띄우기")
-                    Text("팔레트에서 앱을 고르면 그 앱 창을 커서 자리로 옮겨요.")
-                }
+                .pickerStyle(.radioGroup)
             } header: {
                 Text("커서와 앱")
             } footer: {
-                if preferences.appComesToCursor && !trusted { note("앱 창을 옮기려면 아래에서 손쉬운 사용 권한을 켜 주세요.") }
+                note(cursorNote)
             }
 
             Section {
@@ -1046,6 +1035,14 @@ struct PreferencesView: View {
         .onReceive(tick) { _ in
             trusted = AXIsProcessTrusted()
             login = LoginItem.isOn
+        }
+    }
+
+    private var cursorNote: String {
+        switch preferences.cursorMode {
+        case .off: "커서와 앱 창을 옮기지 않아요."
+        case .follow: "다른 모니터에 있는 앱으로 바꾸면 그 앱 창 한가운데로 커서를 옮겨요."
+        case .summon: trusted ? "팔레트에서 앱을 고르면 그 앱 창을 커서 자리로 옮겨요." : "앱 창을 옮기려면 아래에서 손쉬운 사용 권한을 켜 주세요."
         }
     }
 
@@ -1273,7 +1270,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }.store(in: &subscriptions)
 
         palette.onChoose = { [weak self] item in
-            let point = Preferences.shared.appComesToCursor && AXIsProcessTrusted() ? NSEvent.mouseLocation : nil
+            let point = Preferences.shared.cursorMode == .summon && AXIsProcessTrusted() ? NSEvent.mouseLocation : nil
             if let tile = self?.tiles[item.key] { tile.open(at: point) } else if let url = item.url { InstalledApps.launch(url, at: point) }
         }
         rescanInstalled()
@@ -1314,7 +1311,8 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { note in
             let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
-            if !App.placer.owns(app) { App.cursor.follow(app) }
+            App.placer.activated(app)
+            App.cursor.follow(app)
         }
         // 켜지고 꺼지는 순간 바로 반영한다. 진짜 Dock은 종료를 0.6초쯤 늦게 반영하므로 몇 번 더 본다.
         for name in [NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didTerminateApplicationNotification] {
