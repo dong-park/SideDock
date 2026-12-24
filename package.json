@@ -1,6 +1,6 @@
 {
   "name": "sidedock",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Cmd+클릭하면 커서 자리에 펼쳐지는 macOS 앱 팔레트",
   "license": "MIT",
   "repository": "github:dong-park/SideDock",
