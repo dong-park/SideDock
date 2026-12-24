@@ -162,11 +162,14 @@ enum InstalledApps {
         MDItemCreateWithURL(nil, url as CFURL).flatMap { MDItemCopyAttribute($0, kMDItemLastUsedDate) as? Date }
     }
 
-    static func launch(_ url: URL) {
+    static func launch(_ url: URL, at point: NSPoint? = nil) {
         let configuration = NSWorkspace.OpenConfiguration()
         configuration.activates = true
+        let placing = point.map { App.placer.begin(at: $0) }
         NSWorkspace.shared.openApplication(at: url, configuration: configuration) { app, _ in
-            DispatchQueue.main.async { App.cursor.follow(app) }
+            DispatchQueue.main.async {
+                if let placing { App.placer.place(app, placing) } else { App.cursor.follow(app) }
+            }
         }
     }
 }
@@ -475,7 +478,7 @@ final class TileView: NSView {
     @objc private func choose() { if let onOpen { onOpen(self) } else { open() } }
     override func accessibilityPerformPress() -> Bool { choose(); return true }
 
-    @objc func open() {
+    func open(at point: NSPoint? = nil) {
         switch item.kind {
         case .separator, .more: break
         case .trash: NSWorkspace.shared.open(URL(fileURLWithPath: NSHomeDirectory() + "/.Trash"))
@@ -483,7 +486,7 @@ final class TileView: NSView {
         case .app:
             guard let url = item.url else { return }
             if runningApp == nil { bounce() }
-            InstalledApps.launch(url)
+            InstalledApps.launch(url, at: point)
         }
     }
 }
@@ -569,11 +572,22 @@ final class Palette {
     func update(_ items: [Item]) {
         guard isOpen else { return }
         self.items = items
-        if showsAll { present(rest, columns: 8, refreshing: true) } else { presentCompact(refreshing: true) }
+        let next = showsAll ? rest : compact
+        // 앱 구성이 그대로면 알림 점과 실행 표시만 바꿔 누르던 아이콘을 지킨다.
+        let tiles = content?.documentView?.subviews as? [TileView] ?? []
+        if tiles.map(\.item.key) == next.map(\.key) {
+            zip(tiles, next).forEach { $0.update($1) }
+        } else if showsAll {
+            present(next, columns: 8, refreshing: true)
+        } else {
+            presentCompact(refreshing: true)
+        }
     }
 
+    private var compact: [Item] { items + [Item(kind: .more, title: "모든 앱")] }
+
     private func presentCompact(refreshing: Bool = false) {
-        present(items + [Item(kind: .more, title: "모든 앱")], columns: max(3, Int(ceil(sqrt(Double(items.count + 1) * 1.6)))), refreshing: refreshing)
+        present(compact, columns: max(3, Int(ceil(sqrt(Double(items.count + 1) * 1.6)))), refreshing: refreshing)
     }
 
     // 첫 화면에 있는 앱은 빼되, 즐겨찾기는 늘 맨 위에 둔다.
@@ -757,17 +771,25 @@ final class CursorFollower {
         focusedWindowFrame(of: pid) ?? frontWindowFrame(of: pid)
     }
 
-    private static func focusedWindowFrame(of pid: pid_t) -> NSRect? {
+    private static func value(_ element: AXUIElement, _ name: String) -> CFTypeRef? {
+        var result: CFTypeRef?
+        return AXUIElementCopyAttributeValue(element, name as CFString, &result) == .success ? result : nil
+    }
+
+    static func focusedWindow(of pid: pid_t) -> AXUIElement? {
         let app = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(app, 0.1)
-        func value(_ element: AXUIElement, _ name: String) -> CFTypeRef? {
-            var result: CFTypeRef?
-            return AXUIElementCopyAttributeValue(element, name as CFString, &result) == .success ? result : nil
-        }
         guard let found = value(app, kAXFocusedWindowAttribute) else { return nil }
         let window = found as! AXUIElement
-        guard value(window, kAXRoleAttribute) as? String == kAXWindowRole,
-              let position = value(window, kAXPositionAttribute), let size = value(window, kAXSizeAttribute) else { return nil }
+        return value(window, kAXRoleAttribute) as? String == kAXWindowRole ? window : nil
+    }
+
+    static func isFullScreen(_ window: AXUIElement) -> Bool { value(window, "AXFullScreen") as? Bool ?? false }
+
+    private static func focusedWindowFrame(of pid: pid_t) -> NSRect? { focusedWindow(of: pid).flatMap(frame) }
+
+    static func frame(of window: AXUIElement) -> NSRect? {
+        guard let position = value(window, kAXPositionAttribute), let size = value(window, kAXSizeAttribute) else { return nil }
         var rect = CGRect.zero
         AXValueGetValue(position as! AXValue, .cgPoint, &rect.origin)
         AXValueGetValue(size as! AXValue, .cgSize, &rect.size)
@@ -784,7 +806,88 @@ final class CursorFollower {
     // 창과 커서 API는 왼쪽 위가 원점이고 AppKit은 왼쪽 아래가 원점이다.
     private static var height: CGFloat { NSScreen.screens.first?.frame.height ?? 0 }
     private static func flip(_ point: NSPoint) -> CGPoint { CGPoint(x: point.x, y: height - point.y) }
-    private static func flip(_ rect: CGRect) -> NSRect { NSRect(x: rect.minX, y: height - rect.maxY, width: rect.width, height: rect.height) }
+    static func flip(_ rect: CGRect) -> NSRect { NSRect(x: rect.minX, y: height - rect.maxY, width: rect.width, height: rect.height) }
+}
+
+// MARK: 커서 위로 앱 띄우기
+
+final class WindowPlacer {
+    private let queue = DispatchQueue(label: "sidedock.place", qos: .userInteractive)
+    private var generation = 0
+    private var pid: pid_t?
+    // 고른 앱이 앞으로 나올 때까지는 어느 앱인지 모른다.
+    private var isStarting = false
+
+    struct Request { let point: NSPoint, generation: Int }
+
+    func begin(at point: NSPoint) -> Request {
+        generation += 1
+        pid = nil
+        isStarting = true
+        return Request(point: point, generation: generation)
+    }
+
+    // 창을 옮기는 앱이면 커서는 그대로 둔다. 그사이 다른 앱으로 넘어가면 옮기기를 그만둔다.
+    func owns(_ app: NSRunningApplication?) -> Bool {
+        if isStarting { return true }
+        if pid != nil, app?.processIdentifier == pid { return true }
+        if pid != nil { finish() }
+        return false
+    }
+
+    func place(_ app: NSRunningApplication?, _ request: Request) {
+        guard request.generation == generation else { return }
+        isStarting = false
+        guard let app else { return finish() }
+        pid = app.processIdentifier
+        attempt(app.processIdentifier, request, until: Date().addingTimeInterval(10))
+    }
+
+    private func finish() {
+        generation += 1
+        pid = nil
+        isStarting = false
+    }
+
+    // 막 켜지는 앱은 창이 늦게 뜬다. 응답이 느린 앱을 기다리느라 클릭이 멎지 않게 창은 다른 스레드에서 읽는다.
+    private func attempt(_ pid: pid_t, _ request: Request, until deadline: Date) {
+        guard request.generation == generation else { return }
+        guard Date() < deadline else { return finish() }
+        queue.async { [weak self] in
+            let window = CursorFollower.focusedWindow(of: pid)
+            let found = window.flatMap { window in CursorFollower.frame(of: window).map { (window, $0, CursorFollower.isFullScreen(window)) } }
+            DispatchQueue.main.async {
+                guard let self, request.generation == self.generation else { return }
+                guard let (window, frame, isFullScreen) = found else {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { self.attempt(pid, request, until: deadline) }
+                    return
+                }
+                let screen = NSScreen.screens.first { NSMouseInRect(request.point, $0.frame, false) }
+                if !isFullScreen, let screen, let target = Self.target(window: frame, cursor: request.point, area: screen.visibleFrame) {
+                    self.move(window, to: CursorFollower.flip(target), resizing: target.size != frame.size)
+                }
+                // 앞으로 나왔다는 알림이 조금 늦게 와도 커서가 튀지 않게 잠깐 더 기다린다.
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1) { if request.generation == self.generation { self.finish() } }
+            }
+        }
+    }
+
+    private func move(_ window: AXUIElement, to rect: CGRect, resizing: Bool) {
+        queue.async {
+            var rect = rect
+            if let origin = AXValueCreate(.cgPoint, &rect.origin) { AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, origin) }
+            if resizing, let size = AXValueCreate(.cgSize, &rect.size) { AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, size) }
+        }
+    }
+
+    // 커서를 창 한가운데에 두되 화면 밖으로는 나가지 않는다. 화면보다 큰 창은 화면에 맞춰 줄인다. 이미 커서가 창 위에 있으면 그대로 둔다.
+    static func target(window: NSRect, cursor: NSPoint, area: NSRect) -> NSRect? {
+        guard !window.contains(cursor) else { return nil }
+        let size = NSSize(width: min(window.width, area.width), height: min(window.height, area.height))
+        return NSRect(x: min(max(cursor.x - size.width / 2, area.minX), area.maxX - size.width),
+                      y: min(max(cursor.y - size.height / 2, area.minY), area.maxY - size.height),
+                      width: size.width, height: size.height)
+    }
 }
 
 // MARK: 환경설정
@@ -812,6 +915,7 @@ final class Preferences: ObservableObject {
     @Published var showsBar: Bool { didSet { store.set(showsBar, forKey: "showsBar") } }
     @Published var hidesDock: Bool { didSet { store.set(hidesDock, forKey: "hidesDock") } }
     @Published var cursorFollows: Bool { didSet { store.set(cursorFollows, forKey: "cursorFollows") } }
+    @Published var appComesToCursor: Bool { didSet { store.set(appComesToCursor, forKey: "appComesToCursor") } }
 
     private init() {
         let store = UserDefaults.standard
@@ -821,6 +925,7 @@ final class Preferences: ObservableObject {
         showsBar = store.bool(forKey: "showsBar")
         hidesDock = store.bool(forKey: "hidesDock")
         cursorFollows = store.bool(forKey: "cursorFollows")
+        appComesToCursor = store.bool(forKey: "appComesToCursor")
         paletteIsOn = store.object(forKey: "paletteOnCommandClick") as? Bool ?? true
         let button = store.integer(forKey: "openButton")
         openButton = Self.buttons.indices.contains(button) ? button : 0
@@ -905,11 +1010,18 @@ struct PreferencesView: View {
             }
 
             Section {
-                Toggle("커서도 앱을 따라가기", isOn: $preferences.cursorFollows)
+                Toggle(isOn: $preferences.cursorFollows) {
+                    Text("커서도 앱을 따라가기")
+                    Text("다른 모니터에 있는 앱으로 바꾸면 그 앱 창 한가운데로 커서를 옮겨요.")
+                }
+                Toggle(isOn: $preferences.appComesToCursor) {
+                    Text("커서 위로 앱 띄우기")
+                    Text("팔레트에서 앱을 고르면 그 앱 창을 커서 자리로 옮겨요.")
+                }
             } header: {
-                Text("모니터 여러 대")
+                Text("커서와 앱")
             } footer: {
-                note("다른 모니터에 있는 앱으로 바꾸면 그 앱 창 한가운데로 커서를 옮겨요.")
+                if preferences.appComesToCursor && !trusted { note("앱 창을 옮기려면 아래에서 손쉬운 사용 권한을 켜 주세요.") }
             }
 
             Section {
@@ -1106,6 +1218,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     static let label = NameLabel()
     static let cursor = CursorFollower()
+    static let placer = WindowPlacer()
     static let bounceRoom: CGFloat = 22
     // 유리 그림자가 창 테두리에서 각지게 잘리지 않을 만큼 띄운다. 창 그림자까지 켜면 테두리가 겹쳐 거칠어진다.
     static let shadowRoom: CGFloat = 40
@@ -1160,7 +1273,8 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }.store(in: &subscriptions)
 
         palette.onChoose = { [weak self] item in
-            if let tile = self?.tiles[item.key] { tile.open() } else if let url = item.url { InstalledApps.launch(url) }
+            let point = Preferences.shared.appComesToCursor && AXIsProcessTrusted() ? NSEvent.mouseLocation : nil
+            if let tile = self?.tiles[item.key] { tile.open(at: point) } else if let url = item.url { InstalledApps.launch(url, at: point) }
         }
         rescanInstalled()
         trigger.onClick = { [weak self] point, opens in
@@ -1180,11 +1294,13 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         updater.start()
         let center = NotificationCenter.default
         center.addObserver(forName: Favorites.changed, object: nil, queue: .main) { [weak self] _ in
-            guard let self else { return }
-            palette.update(paletteItems)
+            self?.updatePalette()
         }
         center.addObserver(forName: NSMenu.didBeginTrackingNotification, object: nil, queue: nil) { [weak self] _ in self?.menuIsOpen = true }
-        center.addObserver(forName: NSMenu.didEndTrackingNotification, object: nil, queue: nil) { [weak self] _ in self?.menuIsOpen = false }
+        center.addObserver(forName: NSMenu.didEndTrackingNotification, object: nil, queue: nil) { [weak self] _ in
+            self?.menuIsOpen = false
+            DispatchQueue.main.async { self?.updatePalette() }
+        }
 
         let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
             self?.refresh()
@@ -1197,13 +1313,16 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             apply(items, animated: false)
         }
         NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { note in
-            App.cursor.follow(note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)
+            let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+            if !App.placer.owns(app) { App.cursor.follow(app) }
         }
-        // 켜지고 꺼지는 순간 바로 반영한다. 진짜 Dock은 조금 늦게 바뀌므로 한 번 더 본다.
+        // 켜지고 꺼지는 순간 바로 반영한다. 진짜 Dock은 종료를 0.6초쯤 늦게 반영하므로 몇 번 더 본다.
         for name in [NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didTerminateApplicationNotification] {
             NSWorkspace.shared.notificationCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 self?.refresh()
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { self?.refresh() }
+                for delay in [0.15, 0.3, 0.45, 0.6, 0.75, 1] {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + delay) { self?.refresh() }
+                }
             }
         }
         for number in [SIGTERM, SIGINT] {
@@ -1234,9 +1353,17 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     self.trashWasEmpty = empty
                     self.tiles["trash"]?.loadImage()
                 }
-                if next != self.items { self.apply(next, animated: true) }
+                if next != self.items {
+                    self.apply(next, animated: true)
+                    self.updatePalette()
+                }
             }
         }
+    }
+
+    // 아이콘의 메뉴가 떠 있을 때 아이콘을 갈아 끼우면 고른 메뉴가 듣지 않는다. 메뉴가 닫힌 뒤에 바꾼다.
+    private func updatePalette() {
+        if !menuIsOpen { palette.update(paletteItems) }
     }
 
     private func apply(_ next: [Item], animated: Bool) {
